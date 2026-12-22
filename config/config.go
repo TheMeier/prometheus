@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"mime"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -159,6 +160,35 @@ func LoadFile(filename string, agentMode bool, logger *slog.Logger) (*Config, er
 
 func boolPtr(b bool) *bool {
 	return &b
+}
+
+// mergeHTTPHeaders returns local with copies of all global headers added
+// whose canonical names are not already set in local. Local headers take
+// precedence over global ones.
+func mergeHTTPHeaders(global, local *config.Headers) *config.Headers {
+	if global == nil || len(global.Headers) == 0 {
+		return local
+	}
+	if local == nil {
+		local = &config.Headers{}
+	}
+	if local.Headers == nil {
+		local.Headers = make(map[string]config.Header, len(global.Headers))
+	}
+	localNames := make(map[string]struct{}, len(local.Headers))
+	for name := range local.Headers {
+		localNames[http.CanonicalHeaderKey(name)] = struct{}{}
+	}
+	for name, header := range global.Headers {
+		if _, ok := localNames[http.CanonicalHeaderKey(name)]; ok {
+			continue
+		}
+		header.Values = slices.Clone(header.Values)
+		header.Secrets = slices.Clone(header.Secrets)
+		header.Files = slices.Clone(header.Files)
+		local.Headers[name] = header
+	}
+	return local
 }
 
 // The defaults applied before parsing the respective config sections.
@@ -376,6 +406,7 @@ func (c *Config) GetScrapeConfigs() ([]*ScrapeConfig, error) {
 				return nil, fileErr(filename, err)
 			}
 			for _, scfg := range cfg.ScrapeConfigs {
+				scfg.SetDirectory(filepath.Dir(filename))
 				if err := scfg.Validate(c.GlobalConfig); err != nil {
 					return nil, fileErr(filename, err)
 				}
@@ -385,7 +416,6 @@ func (c *Config) GetScrapeConfigs() ([]*ScrapeConfig, error) {
 				}
 				jobNames[scfg.JobName] = fmt.Sprintf("%q", filePath(filename))
 
-				scfg.SetDirectory(filepath.Dir(filename))
 				scfgs = append(scfgs, scfg)
 			}
 		}
@@ -552,6 +582,10 @@ type GlobalConfig struct {
 	// When enabled, Prometheus stores samples for scrape_timeout_seconds,
 	// scrape_sample_limit, and scrape_body_size_bytes.
 	ExtraScrapeMetrics *bool `yaml:"extra_scrape_metrics,omitempty"`
+	// Default custom HTTP headers for scrape configs. They are merged into
+	// each scrape config's http_headers; a header set in the scrape config
+	// takes precedence over a global header with the same name.
+	ScrapeHTTPHeaders *config.Headers `yaml:"scrape_http_headers,omitempty"`
 }
 
 // ScrapeProtocol represents supported protocol for scraping metrics.
@@ -649,6 +683,7 @@ func validateAcceptScrapeProtocols(sps []ScrapeProtocol) error {
 func (c *GlobalConfig) SetDirectory(dir string) {
 	c.QueryLogFile = config.JoinDir(dir, c.QueryLogFile)
 	c.ScrapeFailureLogFile = config.JoinDir(dir, c.ScrapeFailureLogFile)
+	c.ScrapeHTTPHeaders.SetDirectory(dir)
 }
 
 // UnmarshalYAML implements the yaml.Unmarshaler interface.
@@ -659,6 +694,11 @@ func (c *GlobalConfig) UnmarshalYAML(unmarshal func(any) error) error {
 	type plain GlobalConfig
 	if err := unmarshal((*plain)(gc)); err != nil {
 		return err
+	}
+	if gc.ScrapeHTTPHeaders != nil {
+		if err := gc.ScrapeHTTPHeaders.Validate(); err != nil {
+			return fmt.Errorf("global scrape_http_headers: %w", err)
+		}
 	}
 
 	switch gc.MetricNameValidationScheme {
@@ -747,7 +787,8 @@ func (c *GlobalConfig) isZero() bool {
 		c.KeepDroppedTargets == 0 &&
 		c.MetricNameValidationScheme == model.UnsetValidation &&
 		c.MetricNameEscapingScheme == "" &&
-		c.ExtraScrapeMetrics == nil
+		c.ExtraScrapeMetrics == nil &&
+		c.ScrapeHTTPHeaders == nil
 }
 
 const DefaultGoGCPercentage = 75
@@ -986,6 +1027,7 @@ func (c *ScrapeConfig) Validate(globalConfig GlobalConfig) error {
 	if c.ExtraScrapeMetrics == nil {
 		c.ExtraScrapeMetrics = globalConfig.ExtraScrapeMetrics
 	}
+	c.HTTPClientConfig.HTTPHeaders = mergeHTTPHeaders(globalConfig.ScrapeHTTPHeaders, c.HTTPClientConfig.HTTPHeaders)
 
 	if c.ScrapeProtocols == nil {
 		switch {

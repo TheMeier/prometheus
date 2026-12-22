@@ -126,6 +126,18 @@ global:
   # Reloading the configuration will reopen the file.
   [ scrape_failure_log_file: <string> ]
 
+  # Default custom HTTP headers for all scrape configs. They are merged into
+  # each scrape config's `http_headers`. A header set in a scrape config takes
+  # precedence over a global header with the same name; set it to `{}` (for
+  # example `X-Foo: {}`) to not send an inherited header for that scrape config.
+  # Header values use the same format as `http_headers` in `<http_config>`.
+  [ scrape_http_headers:
+      [ <string>:
+        [ values: [<string>, ...] ]
+        [ secrets: [<secret>, ...] ]
+        [ files: [<string>, ...] ]
+      ] ... ]
+
   # An uncompressed response body larger than this many bytes will cause the
   # scrape to fail. 0 means no limit. Example: 100MB.
   # This is an experimental feature, this behaviour could
